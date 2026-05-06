@@ -1,83 +1,47 @@
-import { createClient } from "@/lib/supabase/server";
 import { NextRequest, NextResponse } from "next/server";
-import { sendPaymentConfirmationEmail } from "@/lib/resend";
+import { createClient } from "@/lib/supabase/server";
+import { createClient as createAdmin } from "@supabase/supabase-js";
 
 export async function POST(req: NextRequest) {
   const { reference } = await req.json();
+  if (!reference)
+    return NextResponse.json({ error: "Missing reference" }, { status: 400 });
 
-  if (!reference) {
-    return NextResponse.json({ error: "Reference required." }, { status: 400 });
-  }
-
-  // Verify with Paystack
+  // Verify with Paystack directly
   const res = await fetch(
     `https://api.paystack.co/transaction/verify/${reference}`,
-    {
-      headers: {
-        Authorization: `Bearer ${process.env.PAYSTACK_SECRET_KEY}`,
-      },
-    }
+    { headers: { Authorization: `Bearer ${process.env.PAYSTACK_SECRET_KEY}` } }
+  );
+  const data = await res.json();
+  if (!data.status || data.data?.status !== "success")
+    return NextResponse.json({ error: "Payment not verified" }, { status: 400 });
+
+  // Get logged-in user (server client is fine for reading session)
+  const supabase = await createClient();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+
+  // Use admin client for DB write — bypasses RLS (same pattern as webhook)
+  const admin = createAdmin(
+    process.env.NEXT_PUBLIC_SUPABASE_URL!,
+    process.env.SUPABASE_SERVICE_ROLE_KEY!
   );
 
-  const data = await res.json();
+  const nextDate = new Date();
+  nextDate.setDate(nextDate.getDate() + 30);
 
-  if (!data.status || data.data.status !== "success") {
-    return NextResponse.json({ error: "Payment not successful." }, { status: 400 });
-  }
-
-  const email = data.data.customer.email;
-  const type = data.data.metadata?.type || "enrollment";
-  const supabase = await createClient();
-
-  if (type === "renewal") {
-    // Update subscription for logged-in user
-    const {
-      data: { user },
-    } = await supabase.auth.getUser();
-
-    if (user) {
-      const nextPaymentDate = new Date();
-      nextPaymentDate.setMonth(nextPaymentDate.getMonth() + 1);
-
-      await supabase
-        .from("profiles")
-        .update({
-          subscription_status: "active",
-          next_payment_date: nextPaymentDate.toISOString(),
-        })
-        .eq("id", user.id);
-    }
-  } else {
-    // Enrollment: mark payment record
-    await supabase.from("payments").upsert({ email, reference });
-
-    // Update profile if exists
-    const { data: profile } = await supabase
-      .from("profiles")
-      .select("id, full_name, email")
-      .eq("email", email)
-      .single();
-
-    if (profile) {
-      const nextPaymentDate = new Date();
-      nextPaymentDate.setMonth(nextPaymentDate.getMonth() + 1);
-
-      await supabase
-        .from("profiles")
-        .update({
-          paid: true,
-          subscription_status: "active",
-          next_payment_date: nextPaymentDate.toISOString(),
-        })
-        .eq("id", profile.id);
-
-      try {
-        await sendPaymentConfirmationEmail(profile.email, profile.full_name);
-      } catch {
-        // non-fatal
-      }
-    }
-  }
+  await admin
+    .from("profiles")
+    .update({
+      status: "approved",
+      paid: true,
+      subscription_status: "active",
+      next_payment_date: nextDate.toISOString(),
+      payment_ref: reference,
+    })
+    .eq("id", user.id);
 
   return NextResponse.json({ success: true });
 }

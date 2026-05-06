@@ -1,52 +1,44 @@
+import { NextRequest, NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
-import { NextResponse } from "next/server";
 
-export async function POST() {
+export async function POST(req: NextRequest) {
   const supabase = await createClient();
-
   const {
     data: { user },
   } = await supabase.auth.getUser();
-  if (!user)
-    return NextResponse.json({ error: "Unauthorized." }, { status: 401 });
+  if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
   const { data: profile } = await supabase
     .from("profiles")
-    .select("email")
+    .select("email, full_name")
     .eq("id", user.id)
     .single();
+  if (!profile) return NextResponse.json({ error: "Profile not found" }, { status: 404 });
 
-  if (!profile?.email)
-    return NextResponse.json({ error: "Profile not found." }, { status: 404 });
-
-  const res = await fetch("https://api.paystack.co/transaction/initialize", {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${process.env.PAYSTACK_SECRET_KEY}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      email: profile.email,
-      amount: 500000, // ₦5,000 in kobo
-      currency: "NGN",
-      callback_url: `${process.env.NEXT_PUBLIC_APP_URL}/dashboard`,
-      metadata: {
-        type: "renewal",
-        user_id: user.id,
+  try {
+    const response = await fetch("https://api.paystack.co/transaction/initialize", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${process.env.PAYSTACK_SECRET_KEY}`,
+        "Content-Type": "application/json",
       },
-    }),
-  });
-
-  const data = await res.json();
-
-  if (!data.status) {
-    return NextResponse.json(
-      { error: data.message || "Renewal initialization failed." },
-      { status: 400 }
-    );
+      body: JSON.stringify({
+        email: profile.email,
+        amount: 500000, // ₦5,000 in kobo
+        currency: "NGN",
+        callback_url: `${process.env.NEXT_PUBLIC_APP_URL}/dashboard`,
+        metadata: {
+          source: "subscription_renewal", // webhook checks this
+          user_id: user.id,
+          plan: process.env.PAYSTACK_PLAN_CODE,
+        },
+      }),
+    });
+    const data = await response.json();
+    if (!data.status) throw new Error(data.message);
+    return NextResponse.json({ authorization_url: data.data.authorization_url });
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : "Unknown error";
+    return NextResponse.json({ error: msg }, { status: 500 });
   }
-
-  return NextResponse.json({
-    authorization_url: data.data.authorization_url,
-  });
 }
